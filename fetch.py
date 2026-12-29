@@ -6,7 +6,7 @@ import eccodes as ec
 from scipy.spatial import cKDTree
 
 SITE = os.environ.get("SITE", "")
-VERSIE = 1
+VERSIE = 2
 LEEG = -32768
 BASIS = "https://opendata.dwd.de/weather/nwp/v1/m/icon/p"
 # zelfde rasters als GFS: (noord, zuid, west, oost, stap in graden)
@@ -35,6 +35,30 @@ PARAMETERS = {
     "temp850": ("Temperatuur op 1,5 km", "°C", 10, ["t850"]),
     "straalstroom": ("Straalstroom", "km/u", 10, ["u300", "v300"]),
 }
+
+
+# polair- en vortexkaart: heel rond, 90 t/m 10 graden N (om de 5), lengte om de 15
+P_LAT = list(range(90, 9, -5))
+P_LON = list(range(0, 360, 15))
+P_VELDEN = [("msl", None), ("gh", 500), ("gh", 100), ("gh", 50)]
+
+
+def schrijf_pool(velden, stappen):
+    """velden: {(code, vlak, stap): raster}. Geeft de stappen die compleet zijn."""
+    os.makedirs("site/pool", exist_ok=True)
+    klaar = []
+    for s in stappen:
+        if all((c, v, s) in velden for c, v in P_VELDEN):
+            delen = [velden[(c, v, s)] / (10 if c == "msl" else 1) for c, v in P_VELDEN]
+            with open(f"site/pool/{s:03d}.bin", "wb") as f:
+                f.write(b"".join(int16(d) for d in delen))
+            klaar.append(s)
+    return klaar
+
+
+P_EXTRA = {"gh100": ("FI", 10000), "gh50": ("FI", 5000)}
+P_NAAM = {"msl": ("msl", None), "gh500": ("gh", 500),
+          "gh100": ("gh", 100), "gh50": ("gh", 50)}
 
 
 def get(url):
@@ -110,18 +134,21 @@ def punten(t):
         y = np.arange(n, z - stap_ / 2, -stap_)
         x = np.arange(west, oost + stap_ / 2, stap_)
         uit[naam] = boom.query(bol(*np.meshgrid(y, x, indexing="ij")))[1]
+    y, x = np.meshgrid(P_LAT, P_LON, indexing="ij")
+    uit["pool"] = boom.query(bol(y, x))[1]
     return uit
 
 
 def stap(t, idx, s):
     uit = {}
-    for sleutel, v in VELDEN.items():
+    extra = P_EXTRA if s % 12 == 0 else {}
+    for sleutel, v in {**VELDEN, **extra}.items():
         try:
             w = lees(get(url(t, s, *v)))
         except Exception as e:
             print("Mist:", sleutel, s, e, flush=True)
             continue
-        if sleutel == "gh500":
+        if sleutel.startswith("gh"):
             w = w / 9.80665  # geopotentiaal naar meters
         uit[sleutel] = {g: w[i].astype("float32") for g, i in idx.items()}
     print("stap", s, flush=True)
@@ -256,6 +283,10 @@ def main():
     info = dict(run=naam, binnen=binnen, eerste=eerste or binnen, versie=VERSIE,
                 stappen=alle_stappen, runs=runs, nieuw=len(stappen),
                 **gebieden["groot"], gebieden=gebieden, parameters=klaar)
+    wil = [s for s in stappen if s % 12 == 0 and s <= 240]
+    velden = {(*P_NAAM[k], s): v["pool"] for s, d in zip(stappen, data)
+              for k, v in d.items() if k in P_NAAM}
+    info["pool"] = dict(stappen=schrijf_pool(velden, wil))
     with open("site/index.json", "w") as f:
         json.dump(info, f, ensure_ascii=False)
     print("Klaar:", naam, len(klaar), "parameters:", ", ".join(klaar))
